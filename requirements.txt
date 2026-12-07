@@ -1,4 +1,6 @@
 streamlit
+streamlit-webrtc
+av
 torch
 torchvision
 Pillow

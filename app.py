@@ -1,12 +1,19 @@
+import sys
+import threading
+import av
 import cv2
 import numpy as np
 from PIL import Image
 import streamlit as st
+from streamlit_webrtc import webrtc_streamer
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models, transforms
 from ultralytics import YOLO
+
+# ponytail: global inference lock since Ultralytics predictor mutates state; use per-session YOLO instances if multi-user concurrency matters
+INFER_LOCK = threading.Lock()
 
 DENOMINATION_VND = {
     "1k": 1_000, "2k": 2_000, "5k": 5_000,
@@ -110,10 +117,11 @@ def load_models():
     return yolo, eff, eff_classes
 
 
-def process_image(img_bgr):
-    yolo_model, eff_model, eff_classes = load_models()
+def process_image(img_bgr, models_bundle=None, imgsz=640):
+    yolo_model, eff_model, eff_classes = models_bundle or load_models()
     H, W = img_bgr.shape[:2]
-    boxes = yolo_model(img_bgr, conf=0.3, iou=0.45, verbose=False)[0].boxes
+    with INFER_LOCK:
+        boxes = yolo_model(img_bgr, imgsz=imgsz, conf=0.3, iou=0.45, verbose=False)[0].boxes
     if len(boxes) == 0:
         return img_bgr, [], 0
 
@@ -173,10 +181,34 @@ def process_image(img_bgr):
     return result_img, detections, total_value
 
 
+def make_frame_callback(models_bundle, imgsz=480):
+    def video_frame_callback(frame: av.VideoFrame) -> av.VideoFrame:
+        img_bgr = frame.to_ndarray(format="bgr24")
+        res_bgr, _, _ = process_image(img_bgr, models_bundle=models_bundle, imgsz=imgsz)
+        return av.VideoFrame.from_ndarray(res_bgr, format="bgr24")
+
+    return video_frame_callback
+
+
 def main():
     st.set_page_config(page_title="Nhận Dạng Tiền Polymer VN", page_icon="💵", layout="wide")
     st.title("🇻🇳 Nhận Dạng Tiền Polymer Việt Nam")
     st.caption("Stage 1: YOLOv8 (Detection) + Stage 2: EfficientNetB0-CBAM (Classification) — Fusion α = 0.4 / 0.6")
+
+    mode = st.radio("Chế độ nhận diện", ["📁 Tải ảnh lên", "🎥 Camera Realtime"], horizontal=True)
+
+    if mode == "🎥 Camera Realtime":
+        models_bundle = load_models()
+        imgsz = st.select_slider("Độ phân giải YOLO (giảm xuống 320 nếu CPU/Cloud bị trễ)", options=[320, 480, 640], value=480)
+        webrtc_streamer(
+            key="vnd-realtime",
+            video_frame_callback=make_frame_callback(models_bundle, imgsz=imgsz),
+            # ponytail: public Google STUN covers standard NATs; add TURN server if strict firewall/4G blocks UDP
+            rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
+            media_stream_constraints={"video": {"width": {"ideal": 640}, "height": {"ideal": 480}}, "audio": False},
+            async_processing=True,
+        )
+        return
 
     col_left, col_right = st.columns(2)
     with col_left:
@@ -211,4 +243,15 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--self-check" in sys.argv:
+        bundle = load_models()
+        cb = make_frame_callback(bundle, imgsz=320)
+        dummy = av.VideoFrame.from_ndarray(np.zeros((480, 640, 3), dtype=np.uint8), format="bgr24")
+        out = []
+        t = threading.Thread(target=lambda: out.append(cb(dummy)))
+        t.start()
+        t.join()
+        assert len(out) == 1 and out[0].to_ndarray(format="bgr24").shape == (480, 640, 3)
+        print("self-check OK")
+    else:
+        main()
